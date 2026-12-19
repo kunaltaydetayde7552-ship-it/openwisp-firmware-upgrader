@@ -211,6 +211,17 @@ class TestTasks(TestUpgraderMixin, TransactionTestCase):
             expires=app_settings.PERSISTENT_RETRY_OPTIONS["claim_timeout"],
         )
 
+    @mock.patch("openwisp_firmware_upgrader.tasks.upgrade_firmware.apply_async")
+    def test_retry_zero_is_normalized_to_first_attempt(self, mocked_upgrade):
+        op = self._create_pending_op(retry_count=0)
+
+        tasks.retry_pending_upgrade.run(op.pk)
+
+        op.refresh_from_db()
+        self.assertEqual(op.retry_count, 1)
+        self.assertIn("Persistent retry #1 starting", op.log)
+        mocked_upgrade.assert_called_once()
+
     @mock.patch(
         "openwisp_firmware_upgrader.tasks.upgrade_firmware.apply_async",
         side_effect=RuntimeError("broker down"),

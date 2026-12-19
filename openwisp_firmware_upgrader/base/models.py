@@ -7,11 +7,12 @@ from pathlib import Path
 
 import jsonschema
 import swapper
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.core.validators import MaxValueValidator
 from django.db import models, transaction
-from django.db.models import Q
+from django.db.models import Case, F, Q, When
 from django.utils import timezone
 from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _
@@ -1882,7 +1883,17 @@ class AbstractUpgradeOperation(
         if expected_retry_count is not None:
             claim["retry_count"] = expected_retry_count
         updated = cls.objects.filter(**claim).update(
-            status="in-progress", next_retry_at=None, claimed_at=timezone.now()
+            status="in-progress",
+            next_retry_at=None,
+            claimed_at=timezone.now(),
+            # A retry dispatched from a stale initial claim has no persisted
+            # failure yet, but it is still the first persistent attempt.  Do
+            # not emit the misleading ``#0`` log line.  The conditional update
+            # keeps this compare-and-swap safe when two workers race.
+            retry_count=Case(
+                When(retry_count=0, then=1),
+                default=F("retry_count"),
+            ),
         )
         if not updated:
             return
@@ -1941,6 +1952,10 @@ class AbstractUpgradeOperation(
             status="pending",
             next_retry_at=now + timedelta(seconds=options["base_delay"]),
             claimed_at=None,
+            retry_count=Case(
+                When(retry_count=0, then=1),
+                default=F("retry_count"),
+            ),
         )
         due_ops = (
             cls.objects.filter(status="pending", next_retry_at__lte=now)
@@ -2160,6 +2175,11 @@ class AbstractUpgradeOperation(
         # this exception is raised when the upgrade is cancelled by the user
         except UpgradeCancelled:
             self.status = "cancelled"
+        # Celery's soft timeout must reach the task-level timeout handler.  It
+        # is deliberately not a RecoverableFailure and should not be converted
+        # into a generic failed operation here.
+        except SoftTimeLimitExceeded:
+            raise
         # raising this exception will cause celery to retry again
         # the upgrade according to its configuration
         except RecoverableFailure as e:

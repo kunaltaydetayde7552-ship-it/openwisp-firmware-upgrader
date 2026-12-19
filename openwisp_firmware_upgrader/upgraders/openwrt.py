@@ -6,6 +6,7 @@ from time import sleep
 
 import jsonschema
 from billiard import Process, Queue
+from celery.exceptions import SoftTimeLimitExceeded
 from django.utils.translation import gettext_lazy as _
 
 from openwisp_controller.connection.exceptions import NoWorkingDeviceConnectionError
@@ -157,8 +158,27 @@ class OpenWrt(object):
         self.check_memory(image_file)
         try:
             self.connection.connector_instance.upload(image_file, remote_path)
+        except SoftTimeLimitExceeded:
+            # Let the task-level timeout handler persist the timeout state.  A
+            # timeout is not a recoverable upload failure and must not enter
+            # the autoretry path.
+            raise
         except Exception as e:
-            raise RecoverableFailure(str(e))
+            details = str(e).strip()
+            if details:
+                message = _("Firmware image upload failed: %(details)s") % {
+                    "details": details
+                }
+            else:
+                operation_id = getattr(self.upgrade_operation, "pk", "unknown")
+                message = _(
+                    "Firmware image upload failed: %(error_type)s "
+                    "(no error details provided for upgrade operation %(operation_id)s)."
+                ) % {
+                    "error_type": type(e).__name__,
+                    "operation_id": operation_id,
+                }
+            raise RecoverableFailure(message) from e
 
     def _verify_device_uuid(self):
         """

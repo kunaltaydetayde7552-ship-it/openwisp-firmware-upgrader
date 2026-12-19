@@ -5,7 +5,7 @@ from time import sleep
 from unittest.mock import patch
 
 from billiard import Queue
-from celery.exceptions import Retry
+from celery.exceptions import Retry, SoftTimeLimitExceeded
 from django.test import TransactionTestCase
 from django.utils import timezone
 from paramiko.ssh_exception import NoValidConnectionsError, SSHException
@@ -17,13 +17,14 @@ from openwisp_controller.connection.connectors.openwrt.ssh import (
 from openwisp_controller.connection.exceptions import NoWorkingDeviceConnectionError
 from openwisp_controller.connection.tests.utils import SshServer
 
-from ..exceptions import UpgradeCancelled
+from ..exceptions import RecoverableFailure, UpgradeCancelled
 from ..swapper import load_model, swapper_load_model
 from ..tasks import upgrade_firmware
 from ..upgraders.openwrt import OpenWrt
 from .base import TestUpgraderMixin, spy_mock
 
 DeviceFirmware = load_model("DeviceFirmware")
+UpgradeOperation = load_model("UpgradeOperation")
 DeviceConnection = swapper_load_model("connection", "DeviceConnection")
 Device = swapper_load_model("config", "Device")
 
@@ -508,13 +509,67 @@ class TestOpenwrtUpgrader(TestUpgraderMixin, TransactionTestCase):
         lines = [
             "Image checksum file found",
             "Checksum different, proceeding",
-            "Detected a recoverable failure: Invalid packet blocking.",
+            "Detected a recoverable failure: Firmware image upload failed: Invalid packet blocking",
             "The upgrade operation will be retried soon.",
-            "Max retries exceeded. Upgrade failed: Invalid packet blocking.",
+            "Max retries exceeded. Upgrade failed: Firmware image upload failed: Invalid packet blocking",
         ]
         for line in lines:
             self.assertIn(line, upgrade_op.log)
         self.assertFalse(device_fw.installed)
+
+    @patch.object(
+        OpenWrtSshConnector,
+        "upload",
+        side_effect=TimeoutError(),
+    )
+    @patch.object(OpenWrt, "check_memory")
+    def test_upload_failure_with_empty_message_includes_context(
+        self, check_memory, upload
+    ):
+        device_fw, device_conn, _ = self._trigger_upgrade(upgrade=False)
+        upgrade_op = UpgradeOperation.objects.create(
+            device=device_fw.device, image=device_fw.image, status="in-progress"
+        )
+        upgrader = OpenWrt(upgrade_op, device_conn)
+
+        with self.assertRaises(RecoverableFailure) as raised:
+            upgrader.upload("/tmp/image.bin", "/tmp/image.bin")
+
+        message = str(raised.exception)
+        self.assertIn("Firmware image upload failed: TimeoutError", message)
+        self.assertIn("no error details provided", message)
+        self.assertIn(str(upgrade_op.pk), message)
+        self.assertIsInstance(raised.exception.__cause__, TimeoutError)
+
+    @patch.object(
+        OpenWrtSshConnector,
+        "upload",
+        side_effect=SoftTimeLimitExceeded(),
+    )
+    @patch.object(OpenWrt, "check_memory")
+    def test_upload_timeout_is_not_wrapped_as_recoverable_failure(
+        self, check_memory, upload
+    ):
+        device_fw, device_conn, _ = self._trigger_upgrade(upgrade=False)
+        upgrade_op = UpgradeOperation.objects.create(
+            device=device_fw.device, image=device_fw.image, status="in-progress"
+        )
+        upgrader = OpenWrt(upgrade_op, device_conn)
+
+        with self.assertRaises(SoftTimeLimitExceeded):
+            upgrader.upload("/tmp/image.bin", "/tmp/image.bin")
+
+    @patch.object(
+        OpenWrtSshConnector,
+        "upload",
+        side_effect=SoftTimeLimitExceeded(),
+    )
+    @patch.object(OpenWrt, "exec_command", side_effect=mocked_exec_upgrade_success)
+    def test_upload_timeout_reaches_task_timeout_handler(self, exec_command, upload):
+        _, _, upgrade_op, _, _ = self._trigger_upgrade()
+
+        self.assertEqual(upgrade_op.status, "failed")
+        self.assertEqual(upgrade_op.log, "Operation timed out.")
 
     @patch("openwisp_controller.connection.settings.MANAGEMENT_IP_ONLY", False)
     @patch.object(OpenWrt, "_call_reflash_command")
